@@ -162,14 +162,13 @@ class MyClientCallbacks : public BLEClientCallbacks {
   }
 };
 
-// OXI One: sparse MIDI, write directly from callback (proven to work)
+// OXI One: parse BLE MIDI and queue messages, same path as WIDI Core,
+// so the queue drain in loop() produces proper USB MIDI packets.
 class MidiCharacteristicCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic* pCharacteristic) {
     String value = pCharacteristic->getValue();
     if (value.length() > 2) {
-      for (int i = 2; i < value.length(); i++) {
-        usb_midi.write((uint8_t)value[i]);
-      }
+      parseBLEMIDI((const uint8_t*)value.c_str(), value.length());
     }
   }
 };
@@ -282,6 +281,29 @@ void connectToDevice() {
   Serial.println(">>> Successfully subscribed to WIDI Core!");
 }
 
+// ---- MIDI DRAIN TASK ----
+// Drains the MIDI queue continuously on its own task so it is never
+// blocked by the BLE scan in loop(). Without this, while the bridge is
+// scanning (5s scan + 2s delay), MIDI piles up in the queue and only
+// flushes when the scan cycle finishes - causing ~7s bursts.
+void midiDrainTask(void* arg) {
+  for (;;) {
+    MidiMessage msg;
+    while (xQueueReceive(midiQueue, &msg, 0) == pdTRUE) {
+      uint8_t packet[4] = {
+        getCIN(msg.status),
+        msg.status,
+        msg.data1,
+        msg.data2
+      };
+      while (!tud_midi_packet_write(packet)) {
+        taskYIELD();
+      }
+    }
+    vTaskDelay(1);
+  }
+}
+
 // ---- ARDUINO ENTRY POINTS ----
 
 void setup() {
@@ -292,6 +314,10 @@ void setup() {
   usb_midi.begin();
   USB.begin();
   delay(1000);
+
+  // Start the MIDI drain task on core 1 so it runs independently of
+  // the BLE scan loop on core 0
+  xTaskCreatePinnedToCore(midiDrainTask, "midiDrain", 4096, NULL, 2, NULL, 1);
 
   Serial.println("Starting BLE MIDI Bridge...");
 
@@ -309,20 +335,6 @@ void setup() {
 }
 
 void loop() {
-  // Drain WIDI Core queue via tud_midi_packet_write from main task
-  MidiMessage msg;
-  while (xQueueReceive(midiQueue, &msg, 0) == pdTRUE) {
-    uint8_t packet[4] = {
-      getCIN(msg.status),
-      msg.status,
-      msg.data1,
-      msg.data2
-    };
-    while (!tud_midi_packet_write(packet)) {
-      taskYIELD();
-    }
-  }
-
   if (!centralConnected && targetDevice == nullptr) {
     Serial.println("Scanning for WIDI Core...");
     BLEScanResults* foundDevices = pBLEScan->start(5, false);
